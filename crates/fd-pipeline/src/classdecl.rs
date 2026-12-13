@@ -566,7 +566,33 @@ fn write_lane(
         }
     };
     let mut at = start;
+    // The project's by-value aggregate members (lane 0 only): each declared whole, the fields
+    // inside it skipped. A member that a field before it overlaps is left out.
+    let mut members: Vec<(u32, u32, &str)> =
+        if lane == 0 { types.user_members(class, start, end).collect() } else { Vec::new() };
+    members.reverse();
+    let mut member = |out: &mut String, at: &mut u32, covered: &mut (u32, u32), upto: u32| {
+        while let Some(&(offset, size, decl)) = members.last() {
+            if offset > upto {
+                break;
+            }
+            members.pop();
+            if offset < *at {
+                continue;
+            }
+            pad(out, *at, offset - *at);
+            line(out, indent);
+            out.push_str(decl);
+            *at = offset + size;
+            *covered = (offset, offset + size);
+        }
+    };
+    let mut covered = (0, 0);
     for (f, _) in fields.iter().zip(lane_of).filter(|&(_, &l)| l == lane) {
+        member(out, &mut at, &mut covered, f.offset);
+        if covered.0 <= f.offset && f.offset < covered.1 {
+            continue;
+        }
         pad(out, at, f.offset.saturating_sub(at));
         line(out, indent);
         let ty = match f.bits {
@@ -620,5 +646,6 @@ fn write_lane(
         }
         at = at.max(f.end());
     }
+    member(out, &mut at, &mut covered, end);
     pad(out, at, end.saturating_sub(at));
 }

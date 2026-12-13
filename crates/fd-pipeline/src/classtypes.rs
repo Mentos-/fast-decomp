@@ -59,10 +59,16 @@ pub(crate) struct ClassTypes {
     /// structure names its fields; a base without one takes the names its derived classes'
     /// structures agree on (the base's members are theirs).
     user_fields: Vec<UserField>,
+    /// The by-value aggregate members (a struct, an array) the project declares for a class
+    /// without a base: (class, offset, size, declaration), sorted. Its flat class form declares
+    /// each whole (`struct Boundary boundary;`), since a path inside one is not a member name.
+    user_members: Vec<UserMember>,
 }
 
 /// A project's name of a class field: (class, offset, bits, name, float member's name).
 type UserField = (u32, u32, u16, Box<str>, Option<Box<str>>);
+/// A project's by-value aggregate member of a class: (class, offset, size, declaration).
+type UserMember = (u32, u32, u32, Box<str>);
 
 impl ClassTypes {
     pub(crate) fn build(
@@ -312,11 +318,29 @@ impl ClassTypes {
         use fd_project::ctype::layout::{LeafKind, leaves};
         type Entry = UserField;
         let mut own: Vec<Entry> = Vec::new();
+        let mut members: Vec<UserMember> = Vec::new();
         for &(c, r) in classes {
+            if self.primary_base(ClassId(c)).is_none() {
+                for m in &store.record(r).members {
+                    let Some(name) = &m.name else { continue };
+                    let decl = store.declare(m.ty, name);
+                    let aggregate = store.as_record(m.ty).is_some() || decl.ends_with(']');
+                    let (Some((size, _)), true) = (store.size_align(m.ty), aggregate) else { continue };
+                    let (Ok(offset), Ok(size)) = (u32::try_from(m.offset), u32::try_from(size)) else { continue };
+                    members.push((c, offset, size, format!("{decl};").into_boxed_str()));
+                }
+            }
             for leaf in leaves(store, r) {
                 let (Ok(offset), true) = (u32::try_from(leaf.offset), leaf.path.len() < 512) else {
                     continue;
                 };
+                // A leaf inside a by-value member (`boundary.points`, `slots[2].x`) of a class without
+                // a base: its form is the flat FD_FIELDS member list, where a path is not a name, so
+                // those bytes keep their offset names. (A derived class the project declares is
+                // printed from the declaration itself, by tools/lift_types.py, and keeps its paths.)
+                if leaf.path.contains(['.', '[']) && self.primary_base(ClassId(c)).is_none() {
+                    continue;
+                }
                 let float = leaf.kind == LeafKind::Float && !leaf.path.ends_with(']');
                 let (int, flt) = if float {
                     let (parent, last) =
@@ -356,12 +380,24 @@ impl ClassTypes {
         own.extend(agreed);
         own.sort();
         self.user_fields = own;
+        members.sort();
+        self.user_members = members;
+    }
+
+    /// The project's by-value aggregate members of class `c` that lie in `start..end`.
+    pub(crate) fn user_members(&self, c: ClassId, start: u32, end: u32) -> impl Iterator<Item = (u32, u32, &str)> {
+        let first = self.user_members.partition_point(|e| e.0 < c.0);
+        let last = self.user_members.partition_point(|e| e.0 <= c.0);
+        self.user_members[first..last]
+            .iter()
+            .filter(move |e| e.1 >= start && e.1 + e.2 <= end)
+            .map(|e| (e.1, e.2, &*e.3))
     }
 
     /// A hash of the project's field names a view of class `c` may print: its own, its primary
     /// bases', and those of the bases it overlays at other offsets (0: none).
     pub(crate) fn user_fields_hash(&self, c: ClassId) -> u64 {
-        if self.user_fields.is_empty() {
+        if self.user_fields.is_empty() && self.user_members.is_empty() {
             return 0;
         }
         let mut h = 0u64;
@@ -376,6 +412,10 @@ impl ClassTypes {
             let end = self.user_fields.partition_point(|e| e.0 <= k.0);
             for e in &self.user_fields[start..end] {
                 let text = format!("{}:{}:{}:{}:{:?}", e.0, e.1, e.2, e.3, e.4);
+                h = h.rotate_left(5) ^ crate::resident::text_hash(&text);
+            }
+            for (offset, size, decl) in self.user_members(k, 0, u32::MAX) {
+                let text = format!("member:{}:{offset}:{size}:{decl}", k.0);
                 h = h.rotate_left(5) ^ crate::resident::text_hash(&text);
             }
             todo.extend(self.primary_base(k));
