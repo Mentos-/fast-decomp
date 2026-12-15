@@ -338,6 +338,8 @@ pub(crate) struct EmitNames<'a> {
     pub uses: &'a [fd_data::Use],
     /// The class layouts' vtable types (CLASSES.md part 2).
     pub class_types: &'a crate::classtypes::ClassTypes,
+    /// The project: names the addresses inside its structure-typed globals.
+    pub project: Option<&'a crate::project::Bound>,
 }
 
 impl fd_emit::Names for EmitNames<'_> {
@@ -367,6 +369,10 @@ impl fd_emit::Names for EmitNames<'_> {
             Some(name) => Some(name),
             None => self.classes.ident(va.0),
         }
+    }
+
+    fn data_float(&self, va: Va, bits: u32) -> Option<&str> {
+        self.project?.global_float(va.0, bits)
     }
 
     fn string_literal(&self, va: Va) -> Option<&[u8]> {

@@ -834,6 +834,34 @@ fn write_globals_h(
             _ => "uint8_t",
         };
         let constant = g.section == SectionKind::ReadOnlyData || g.relro;
+        // A named global the project types as a structure is declared as that structure (the
+        // text names its members: `g_unit.y`).
+        let record = named.and(session.project()).and_then(|b| Some((b, b.global_record(g.va)?)));
+        if let (Some(name), Some((bound, r))) = (named, record) {
+            let _ = write!(
+                line,
+                "extern {}struct {} {name}; /* {} {}",
+                if constant { "const " } else { "" },
+                fd_project::ctype::ident_of(&bound.store().record(r).name),
+                Va(g.va),
+                section_name(g.section, g.relro)
+            );
+            if let Some(u) = bound.global(g.va) {
+                if let Some(ty) = u.ty {
+                    let _ = write!(line, "; project's type {}", bound.store().spell(ty).replace("*/", "* /"));
+                }
+                if let Some(c) = &u.comment {
+                    let _ = write!(line, "; {}", c.replace("*/", "* /").replace('\n', " "));
+                }
+            }
+            line.push_str(" */\n");
+            out.write_all(line.as_bytes())?;
+            continue;
+        }
+        // A named global the project types `float`/`double` is declared so (the text reads
+        // and writes it as a float by name).
+        let float = named.and(session.project()).and_then(|b| b.global_float_type(g.va));
+        let ty = float.unwrap_or(ty);
         let _ = write!(line, "extern {}{ty} ", if constant { "const " } else { "" });
         match named {
             Some(name) => line.push_str(name),
@@ -841,7 +869,7 @@ fn write_globals_h(
                 let _ = write!(line, "g_{:x}", g.va);
             }
         }
-        if single.is_none() || g.kinds.contains(RefKinds::INDEXED) {
+        if float.is_none() && (single.is_none() || g.kinds.contains(RefKinds::INDEXED)) {
             if g.size > 0 {
                 let _ = write!(line, "[{}]", g.size);
             } else {

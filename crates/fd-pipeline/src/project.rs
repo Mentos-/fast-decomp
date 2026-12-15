@@ -88,6 +88,10 @@ pub struct Bound {
     pub(crate) sig_tags: Vec<(fd_analysis::types::Tag, RecordId)>,
     /// Globals the project types as a pointer to a structure: (address, structure), sorted.
     pub(crate) global_pointers: Vec<(u64, RecordId)>,
+    /// The floats a named global declares at its own address: (address, bits, name) of a global
+    /// the project types `float`/`double`, and the first member of one it types as a structure
+    /// when that is a float.
+    pub(crate) global_floats: Vec<(u64, u16, String)>,
 }
 
 /// The project the options name, read and checked against the image: (project, whether it
@@ -355,9 +359,30 @@ impl Bound {
         let mut global_pointers: Vec<(u64, RecordId)> =
             globals.iter().filter_map(|(va, g)| Some((*va, store.pointee_record(g.ty?)?))).collect();
         global_pointers.sort_unstable();
+        let mut global_floats: Vec<(u64, u16, String)> = Vec::new();
+        for (va, g) in &globals {
+            let (Some(name), Some(ty)) = (&g.name, g.ty) else { continue };
+            if let Some(Scalar::Float { bits }) = store.scalar(ty) {
+                global_floats.push((*va, bits, name.clone()));
+            } else if let Some(r) = store.as_record(ty) {
+                for leaf in fd_project::ctype::layout::leaves(store, r) {
+                    // Only at the global's own address: a member inside it is the global's
+                    // symbol plus an offset, where tdboot's objects name each address on its own.
+                    if leaf.offset == 0
+                        && leaf.kind == fd_project::ctype::layout::LeafKind::Float
+                        && !leaf.path.ends_with(']')
+                    {
+                        global_floats.push((*va + leaf.offset, leaf.bits, format!("{name}.{}", leaf.path)));
+                    }
+                }
+            }
+        }
+        global_floats.sort_unstable_by_key(|e| (e.0, e.1));
+        global_floats.dedup_by_key(|e| (e.0, e.1));
         Bound {
             sig_tags,
             global_pointers,
+            global_floats,
             record_count: project.types.records.len(),
             project,
             unverified,
@@ -365,6 +390,31 @@ impl Bound {
             globals: globals.into_iter().collect(),
             problems,
         }
+    }
+
+    /// The name of the float of `bits` bits a named global declares at `va` (see
+    /// `global_floats`).
+    pub(crate) fn global_float(&self, va: u64, bits: u32) -> Option<&str> {
+        let at = self.global_floats.binary_search_by_key(&(va, bits as u16), |e| (e.0, e.1)).ok()?;
+        Some(&self.global_floats[at].2)
+    }
+
+    /// The float type a named global is declared as (the project's type is `float`/`double`).
+    pub(crate) fn global_float_type(&self, va: u64) -> Option<&'static str> {
+        let g = self.global(va)?;
+        g.name.as_ref()?;
+        match self.store().scalar(g.ty?)? {
+            Scalar::Float { bits: 32 } => Some("float"),
+            Scalar::Float { bits: 64 } => Some("double"),
+            _ => None,
+        }
+    }
+
+    /// The structure a named global is declared as (the project's type is a structure).
+    pub(crate) fn global_record(&self, va: u64) -> Option<RecordId> {
+        let g = self.global(va)?;
+        g.name.as_ref()?;
+        self.store().as_record(g.ty?)
     }
 
     pub fn store(&self) -> &TypeStore {

@@ -360,6 +360,13 @@ pub trait Names {
         None
     }
 
+    /// The name of a float of `bits` bits declared at `va` (a global declared `float`, a float
+    /// member of a global declared as a structure: `g_unit.y`). A float read or written there
+    /// prints as the name.
+    fn data_float(&self, _va: Va, _bits: u32) -> Option<&str> {
+        None
+    }
+
     /// The bytes of the string that starts at `va` (without terminator), when the address is
     /// known to hold one. A constant with this value prints as a C string literal.
     fn string_literal(&self, _va: Va) -> Option<&[u8]> {

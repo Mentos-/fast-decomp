@@ -1715,6 +1715,14 @@ impl Printer<'_> {
     /// for the integer one.
     pub(crate) fn float_place(&mut self, addr: ExprId, bits: u32, emit: bool) -> bool {
         let ast = self.ast;
+        if let Expr::Const(imm) = ast.expr(addr) {
+            let names = self.input.names;
+            let Some(name) = names.data_float(Va(imm), bits) else { return false };
+            if emit {
+                self.out.push_str(name);
+            }
+            return true;
+        }
         let (var, offset) = match ast.expr(addr) {
             Expr::Var(var) => (var, 0),
             Expr::Op { op: Op::Add, args, .. } => match (ast.expr(args[0]), ast.expr(args[1])) {
