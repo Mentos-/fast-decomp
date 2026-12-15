@@ -13,7 +13,7 @@ use fd_core::Va;
 use fd_discover::{FuncId, Program};
 use fd_emit::ParamLoc;
 use fd_image::Image;
-use fd_ir::{AbiDesc, RegId};
+use fd_ir::{AbiDesc, Inst, RegId};
 use fd_project::ctype::{EnumId, RecordId, Scalar, Signature, Type, TypeId, TypeStore};
 use fd_project::{Level, Problem, Project, Prop, Subject, Typed};
 
@@ -694,6 +694,9 @@ pub(crate) struct AnchorRecord {
     pub result: u32,
     /// 64-bit loads of a constant address that point to a view: (address, view), in value order.
     pub loads: Box<[(u64, u32)]>,
+    /// Elements of pointer arrays: (view, offset, element view) for a 64-bit load of
+    /// `load(p + offset)[i]` (`p` of the view) whose value points to the element view.
+    pub elems: Box<[(u32, u32, u32)]>,
     pub merges: Box<[(fd_analysis::types::Tag, fd_analysis::types::Tag)]>,
 }
 
@@ -736,12 +739,54 @@ impl AnchorRecord {
                 Some((func.const_u64(addr)?, view))
             })
             .collect();
+        let view_of = |v: Inst| types.value(v).and_then(|vt| vt.pointee);
+        let mut elems: Vec<(u32, u32, u32)> = types
+            .values
+            .iter()
+            .filter_map(|&(value, vt)| {
+                let elem = vt.pointee?;
+                if func.op(value) != fd_ir::Op::Load || func.ty(value).bits() != 64 {
+                    return None;
+                }
+                let &addr = func.args(value).first()?;
+                if func.op(addr) != fd_ir::Op::Add {
+                    return None;
+                }
+                let scaled = |x: Inst| match func.op(x) {
+                    fd_ir::Op::Shl => func.args(x).get(1).and_then(|&k| func.const_u64(k)) == Some(3),
+                    fd_ir::Op::Mul => func.args(x).iter().any(|&k| func.const_u64(k) == Some(8)),
+                    _ => false,
+                };
+                let (a, b) = (func.args(addr)[0], func.args(addr)[1]);
+                let base = if scaled(b) { a } else if scaled(a) { b } else { return None };
+                if func.op(base) != fd_ir::Op::Load || func.ty(base).bits() != 64 {
+                    return None;
+                }
+                let &at = func.args(base).first()?;
+                let (p, offset) = match func.op(at) {
+                    fd_ir::Op::Add => {
+                        let (x, y) = (func.args(at)[0], func.args(at)[1]);
+                        match (func.const_u64(x), func.const_u64(y)) {
+                            (None, Some(c)) => (x, c),
+                            (Some(c), None) => (y, c),
+                            _ => return None,
+                        }
+                    }
+                    _ => (at, 0),
+                };
+                let offset = u32::try_from(offset).ok()?;
+                Some((view_of(p)?, offset, elem))
+            })
+            .collect();
+        elems.sort_unstable();
+        elems.dedup();
         AnchorRecord {
             views,
             fields: fields.into_boxed_slice(),
             params,
             result: pointee(types.result.pointee),
             loads,
+            elems: elems.into_boxed_slice(),
             merges: types.merges.clone().into_boxed_slice(),
         }
     }
@@ -758,6 +803,7 @@ impl AnchorRecord {
             + self.fields.len() * 12
             + self.params.len() * 24
             + self.loads.len() * 16
+            + self.elems.len() * 12
             + self.merges.len() * 16
     }
 }
@@ -807,6 +853,8 @@ pub(crate) fn anchor_views(
     }
     let store = bound.store();
     let mut refused = vec![false; record.views.len()];
+    // Views anchored only weakly (pointer-array elements): not published.
+    let mut soft = vec![false; record.views.len()];
     let set = |out: &mut Vec<Option<RecordId>>,
                refused: &mut Vec<bool>,
                view: u32,
@@ -911,6 +959,9 @@ pub(crate) fn anchor_views(
         let mut changed = false;
         for v in 0..record.views.len() {
             let Some(r) = out[v] else { continue };
+            if soft[v] {
+                continue;
+            }
             for &(offset, bits, pointee) in record.view_fields(v) {
                 if pointee == NO_VIEW {
                     continue;
@@ -923,6 +974,34 @@ pub(crate) fn anchor_views(
                 }
             }
         }
+        // The elements of a member that is an array of pointers to a structure (`R **`): a weak
+        // anchor (the element may be a derived structure the code casts to): only a view no
+        // other anchor reaches and whose fields fit, never published to other functions.
+        for &(view, offset, elem) in record.elems.iter() {
+            let Some(r) = out.get(view as usize).copied().flatten() else { continue };
+            if soft.get(view as usize).copied().unwrap_or(true) {
+                continue;
+            }
+            let leaf = fd_project::ctype::layout::leaves(store, r)
+                .iter()
+                .find(|l| l.offset == u64::from(offset) && l.bits == 64);
+            let Some(l) = leaf else { continue };
+            let inner = match store.get(store.strip(l.ty)) {
+                fd_project::ctype::Type::Pointer { to, .. } => Some(*to),
+                _ => None,
+            };
+            let e = elem as usize;
+            if let Some(t) = inner.and_then(|to| store.pointee_record(to))
+                && e < out.len()
+                && out[e].is_none()
+                && !refused[e]
+                && fits(store, t, record.view_fields(e))
+            {
+                out[e] = Some(t);
+                soft[e] = true;
+                changed = true;
+            }
+        }
         if !changed {
             break;
         }
@@ -930,6 +1009,7 @@ pub(crate) fn anchor_views(
     for (v, view) in record.views.iter().enumerate() {
         if let Some(r) = out[v]
             && view.0.class_id().is_none()
+            && !soft[v]
         {
             published.push((view.0, r));
         }
@@ -938,6 +1018,7 @@ pub(crate) fn anchor_views(
         if let Some(at) = record.views.iter().position(|v| v.0 == own)
             && let Some(r) = out[at]
             && other.class_id().is_none()
+            && !soft[at]
         {
             published.push((other, r));
         }
