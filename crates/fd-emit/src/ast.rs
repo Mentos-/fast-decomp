@@ -286,6 +286,9 @@ pub struct FrameObject {
     pub scalar: bool,
     /// Index of the parameter fact that names it (an incoming stack argument).
     pub param: Option<u32>,
+    /// A scalar of 4 or 8 bytes whose address is not taken, read only by float operations and
+    /// written only floats or constants: declared `float`/`double`.
+    pub float: bool,
 }
 
 /// What an `Undef` leaf asks the oracle.

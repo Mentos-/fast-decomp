@@ -629,7 +629,10 @@ impl Printer<'_> {
                 continue;
             }
             self.out.push_str(INDENT);
-            if object.scalar {
+            if object.float {
+                self.out.push_str(if object.size == 8 { "double " } else { "float " });
+                self.frame_name(object);
+            } else if object.scalar {
                 self.out.push_str(unsigned_type(object.size * 8));
                 self.out.push(' ');
                 self.frame_name(object);
@@ -1075,7 +1078,8 @@ impl Printer<'_> {
 
     fn store(&mut self, addr: crate::ExprId, value: crate::ExprId, va: Va) {
         let bits = self.ast.ty(value).bits();
-        let float = self.s.reprs.get(value.index()) == Some(&Repr::F) && matches!(bits, 32 | 64);
+        let float = (self.s.reprs.get(value.index()) == Some(&Repr::F) || self.frame_float(addr, bits))
+            && matches!(bits, 32 | 64);
         if self.split_store(addr, value, va) {
             return;
         }

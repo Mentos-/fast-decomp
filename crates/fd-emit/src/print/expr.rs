@@ -137,6 +137,13 @@ impl Printer<'_> {
                 // A constant the resolver names is an address: a pointer like any other.
                 Expr::Const(imm) if is_symbol(input, imm, bits) => Repr::P,
                 Expr::Const(_) => Repr::Lit,
+                // A frame scalar declared `float`/`double`.
+                Expr::Load(addr)
+                    if matches!(ast.expr(addr), Expr::FrameAddr(offset)
+                        if ast.frame_object(offset).is_some_and(|o| o.float && o.offset == offset && o.size * 8 == bits)) =>
+                {
+                    Repr::F
+                }
                 Expr::Var(var) => match ast.vars[var].class {
                     VarClass::Signed => Repr::S,
                     VarClass::Float => Repr::F,
@@ -1710,11 +1717,30 @@ impl Printer<'_> {
         }
     }
 
+    /// Whether `addr` is a frame scalar of `bits` bits declared `float`/`double`.
+    pub(crate) fn frame_float(&self, addr: ExprId, bits: u32) -> bool {
+        match self.ast.expr(addr) {
+            Expr::FrameAddr(offset) => self
+                .ast
+                .frame_object(offset)
+                .is_some_and(|o| o.float && o.offset == offset && o.size * 8 == bits),
+            _ => false,
+        }
+    }
+
     /// `var->field` when `var` points to a record with a field of `bits` bits at `offset`.
     /// The float member of the field at `addr` (see [`crate::FieldFact::float`]), as [`place`]
     /// for the integer one.
     pub(crate) fn float_place(&mut self, addr: ExprId, bits: u32, emit: bool) -> bool {
         let ast = self.ast;
+        if self.frame_float(addr, bits) {
+            if emit && let Expr::FrameAddr(offset) = ast.expr(addr)
+                && let Some(object) = ast.frame_object(offset).copied()
+            {
+                self.frame_name(&object);
+            }
+            return true;
+        }
         if let Expr::Const(imm) = ast.expr(addr) {
             let names = self.input.names;
             let Some(name) = names.data_float(Va(imm), bits) else { return false };

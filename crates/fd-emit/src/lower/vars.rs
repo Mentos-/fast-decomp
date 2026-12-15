@@ -330,6 +330,7 @@ impl Lower<'_, '_> {
         self.untyped_pointers();
         self.code_parameters();
         self.layout_frame();
+        self.float_frame();
         self.stats.vars = self.ast.vars.len() as u32;
         self.stats.statements = self.ast.stmts.len() as u32;
     }
@@ -666,7 +667,7 @@ impl Lower<'_, '_> {
                 // Only the sizes of C integer types are scalars.
                 _ => {
                     let scalar = matches!(item.size, 1 | 2 | 4 | 8 | 16);
-                    frame.push(FrameObject { offset: item.offset, size: item.size, scalar, param: None })
+                    frame.push(FrameObject { offset: item.offset, size: item.size, scalar, param: None, float: false })
                 }
             }
         }
@@ -684,7 +685,7 @@ impl Lower<'_, '_> {
                 }
                 continue;
             }
-            frame.push(FrameObject { offset: item.offset, size: 0, scalar: false, param: None });
+            frame.push(FrameObject { offset: item.offset, size: 0, scalar: false, param: None, float: false });
         }
         for slot in &self.t.param_slots {
             frame.push(FrameObject {
@@ -692,6 +693,7 @@ impl Lower<'_, '_> {
                 size: slot.size,
                 scalar: true,
                 param: Some(slot.param),
+                float: false,
             });
         }
         frame.sort_unstable_by_key(|object| (object.offset, object.param.is_none()));
@@ -717,6 +719,96 @@ impl Lower<'_, '_> {
                 end = end.min(start);
             }
             frame[index].size = (end - offset).clamp(1, 1 << 20) as u32;
+        }
+    }
+}
+
+impl Lower<'_, '_> {
+    /// The frame scalars that hold a float: 4 or 8 bytes, the address never taken, every load an
+    /// operand of a float operation, every store (at least one) a float operation's result. (A load copied into a
+    /// float variable does not count: the variable's bits may go on to integer operations, where
+    /// the compiler keeps the value in an integer register.) They are declared `float`/`double` and read and written by name.
+    fn float_frame(&mut self) {
+        let ast = &*self.ast;
+        if !ast.frame.iter().any(|o| o.scalar && o.param.is_none() && matches!(o.size, 4 | 8)) {
+            return;
+        }
+        // Per frame object: (address nodes, loads, float reads, a store that is not a float).
+        let mut count: Vec<(u32, u32, u32, bool)> = vec![(0, 0, 0, false); ast.frame.len()];
+        let index_of = |offset: i64| -> Option<usize> {
+            let i = ast.frame.partition_point(|o| o.offset < offset);
+            (ast.frame.get(i)?.offset == offset).then_some(i)
+        };
+        let frame_load = |id: crate::ExprId| match ast.expr(id) {
+            Expr::Load(addr) => match ast.expr(addr) {
+                Expr::FrameAddr(offset) => index_of(offset),
+                _ => None,
+            },
+            _ => None,
+        };
+        // A store of a float operation's result. (A float variable or a constant stored there
+        // compiles differently once the location is a float: `movss` rather than a store of
+        // the integer register, a constant from `.rdata` rather than an immediate.)
+        let floatish = |id: crate::ExprId| match ast.expr(id) {
+            Expr::Op { op, sub, .. } => sub.lane().is_scalar() && produces_float(op),
+            _ => false,
+        };
+        for id in ast.exprs.ids() {
+            match ast.expr(id) {
+                Expr::FrameAddr(offset) => {
+                    if let Some(i) = index_of(offset) {
+                        count[i].0 += 1;
+                    }
+                }
+                Expr::Load(_) => {
+                    if let Some(i) = frame_load(id) {
+                        count[i].1 += 1;
+                    }
+                }
+                Expr::Op { op, sub, args, .. } if sub.lane().is_scalar() => {
+                    for (index, &arg) in args.iter().enumerate() {
+                        if arg.is_none() {
+                            break;
+                        }
+                        if operand_vote(op, sub.kind(), index) == FLOAT_USE
+                            && let Some(i) = frame_load(arg)
+                        {
+                            count[i].2 += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stores: Vec<u32> = vec![0; ast.frame.len()];
+        for id in ast.stmts.ids() {
+            match ast.stmt(id) {
+                Stmt::Store { addr, value } => {
+                    if let Expr::FrameAddr(offset) = ast.expr(addr)
+                        && let Some(i) = index_of(offset)
+                    {
+                        stores[i] += 1;
+                        if !floatish(value) {
+                            count[i].3 = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (i, object) in self.ast.frame.iter_mut().enumerate() {
+            let (addrs, loads, floats, other) = count[i];
+            // Every address node is the address of one of its loads or stores.
+            // Only the function's own locals (not the caller's home slots, `shadow_<n>`).
+            object.float = object.scalar
+                && object.param.is_none()
+                && object.offset < 0
+                && matches!(object.size, 4 | 8)
+                && loads > 0
+                && stores[i] > 0
+                && floats == loads
+                && !other
+                && addrs == loads + stores[i];
         }
     }
 }
