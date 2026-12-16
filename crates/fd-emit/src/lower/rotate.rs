@@ -108,7 +108,14 @@ impl Lower<'_, '_> {
         fits = fits && copies.iter().all(|&(var, _)| skipped.contains(&var) || self.dead_at(var, follow));
         self.t.rotate_skipped = skipped;
         let enter = if arm == 0 { test } else { self.negate(test) };
-        fits = fits && self.same_test(latch, enter, &copies);
+        // A latch `(step.., c)` (the loop's tail evaluated in its test): the guard must be `c`, and
+        // the loop is `for (; c; step..)`, which runs the step after each iteration and before
+        // each later test, as the `do-while` does.
+        let (value, step) = match self.ast.expr(latch) {
+            Expr::Seq { assigns, value } => (value, Some(assigns)),
+            _ => (latch, None),
+        };
+        fits = fits && self.same_test(value, enter, &copies);
         if fits {
             let va = self.ast.stmts[last].va;
             let mut at = lists[arm].first;
@@ -117,7 +124,20 @@ impl Lower<'_, '_> {
                 out.push(self.ast, at);
                 at = next;
             }
-            self.push(out, Stmt::While { cond: latch, body: loop_body }, va);
+            match step {
+                None => {
+                    self.push(out, Stmt::While { cond: latch, body: loop_body }, va);
+                }
+                Some(assigns) => {
+                    let mut steps = Body::new();
+                    for index in assigns.start..assigns.start + assigns.len {
+                        let (var, value) = self.ast.seq_assigns[index as usize];
+                        self.push(&mut steps, Stmt::Assign { var, value }, va);
+                    }
+                    let init = self.for_init(steps.first, out);
+                    self.push(out, Stmt::For { init, cond: value, step: steps.first, body: loop_body }, va);
+                }
+            }
             self.stats.rotated += 1;
         }
         self.t.rotate_copies = copies;

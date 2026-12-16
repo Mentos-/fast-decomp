@@ -834,10 +834,9 @@ impl Printer<'_> {
             Expr::Seq { assigns, value } => {
                 self.out.push('(');
                 for &(var, assigned) in ast.seq(assigns) {
-                    self.var_name(var);
-                    self.out.push_str(" = ");
-                    let want = self.assign_want(var);
-                    self.expr(assigned, want, Ctx::of(P_COND, false));
+                    // As the statement prints it (a pointer variable takes a pointer): the same
+                    // program either way.
+                    self.assign(var, assigned);
                     self.out.push_str(", ");
                 }
                 self.expr(value, Want::Z, Ctx::of(P_COND, false));

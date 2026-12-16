@@ -163,6 +163,8 @@ pub struct LowerScratch {
     pub(crate) rotate_skipped: Vec<VarId>,
     // -- building --
     pub(crate) break_count: IdxVec<NodeId, u32>,
+    /// Per loop, the `continue` edges that do not leave its tail (a step that must run).
+    pub(crate) continue_count: IdxVec<NodeId, u32>,
     pub(crate) extra_label: BitSet<Block>,
     pub(crate) node_stack: Vec<NodeId>,
     pub(crate) arg_stack: Vec<Arg>,

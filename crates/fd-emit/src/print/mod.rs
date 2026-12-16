@@ -742,7 +742,7 @@ impl Printer<'_> {
         }
     }
 
-    fn assign(&mut self, var: VarId, value: crate::ExprId) {
+    pub(crate) fn assign(&mut self, var: VarId, value: crate::ExprId) {
         self.var_name(var);
         self.out.push_str(" = ");
         // A pointer variable takes a pointer.

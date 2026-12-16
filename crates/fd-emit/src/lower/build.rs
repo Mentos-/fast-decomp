@@ -33,6 +33,7 @@ impl Lower<'_, '_> {
         t.extra_label.reset(func.num_blocks());
         t.copy_depth = 0;
         t.break_count.reset(regions.num_nodes(), 0);
+        t.continue_count.reset(regions.num_nodes(), 0);
         t.node_stack.clear();
         t.arg_stack.clear();
         t.shown_stack.clear();
@@ -46,10 +47,20 @@ impl Lower<'_, '_> {
         self.ast.label_kinds.resize(func.num_blocks(), 0);
         for block in func.blocks() {
             for edge in func.block_succs(block) {
-                if let Transfer::Break(node) = regions.transfer(edge)
-                    && let Some(count) = self.t.break_count.get_mut(node)
-                {
-                    *count += 1;
+                match regions.transfer(edge) {
+                    Transfer::Break(node) => {
+                        if let Some(count) = self.t.break_count.get_mut(node) {
+                            *count += 1;
+                        }
+                    }
+                    Transfer::Continue(node)
+                        if regions.loop_info(node).is_some_and(|info| info.continue_target != block) =>
+                    {
+                        if let Some(count) = self.t.continue_count.get_mut(node) {
+                            *count += 1;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -645,6 +656,73 @@ impl Lower<'_, '_> {
             Class::Stmt => self.func.op(inst).is_terminator(),
             _ => true,
         })
+    }
+
+    /// `(step.., copies.., test)`: the statements of a loop's tail and the copies of its way back,
+    /// all assignments, evaluated in the loop's (hoisted) test.
+    fn seq_test(&mut self, step: &Body, back: &Body, test: ExprId) -> Option<ExprId> {
+        let start = self.ast.seq_assigns.len();
+        for first in [step.first, back.first] {
+            let mut at = first;
+            while let Some(stmt) = at.expand() {
+                at = self.ast.stmts[stmt].next;
+                let Stmt::Assign { var, value } = self.ast.stmts[stmt].stmt else {
+                    self.ast.seq_assigns.truncate(start);
+                    return None;
+                };
+                self.ast.seq_assigns.push((var, value));
+            }
+        }
+        let len = (self.ast.seq_assigns.len() - start) as u32;
+        let assigns = ListRef { start: start as u32, len };
+        Some(self.ast.push_expr(Ty::I1, Expr::Seq { assigns, value: test }))
+    }
+
+    /// The `continue`s of a loop body (not those of loops inside it) as `goto`s to `target`.
+    fn continues_to_goto(&mut self, first: StmtId, target: Block, va: Va) {
+        let mut at = first;
+        while let Some(stmt) = at.expand() {
+            at = self.ast.stmts[stmt].next;
+            match self.ast.stmts[stmt].stmt {
+                Stmt::Continue => {
+                    self.ast.stmts[stmt].stmt = Stmt::Goto(target);
+                    if let Some(count) = self.ast.label_refs.get_mut(target.index()) {
+                        *count += 1;
+                    }
+                    self.stats.gotos += 1;
+                    self.label_kind(target, crate::ast::LABEL_CONTINUE);
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    self.continues_to_goto(then_body, target, va);
+                    self.continues_to_goto(else_body, target, va);
+                }
+                Stmt::Switch { cases, .. } => {
+                    let bodies: Vec<StmtId> = self.ast.case_list(cases).iter().map(|c| c.body).collect();
+                    for body in bodies {
+                        self.continues_to_goto(body, target, va);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `block` is a few assignments without a label, a call or a store: it can be
+    /// evaluated inside a loop's test.
+    fn step_block(&self, block: Block) -> bool {
+        let func = self.func;
+        !self.regions.has_label(block)
+            && self.block_assign_count(block).is_some_and(|n| (1..=MAX_FOR_STEP).contains(&n))
+            && func.block_insts(block).all(|inst| {
+                let data = func.inst(inst);
+                match data.op {
+                    Op::Store | Op::Call | Op::Unknown | Op::TrapIf => false,
+                    Op::Intrinsic => {
+                        func.isa().intrinsics.get(data.aux() as usize).is_some_and(|d| d.pure)
+                    }
+                    _ => true,
+                }
+            })
     }
 
     /// The number of statements `block_stmts` emits when they are all assignments.
@@ -1335,7 +1413,7 @@ impl Lower<'_, '_> {
 
     /// Moves the statement in front of a `for` into its first clause when it assigns a variable
     /// the step assigns: `i = 0; for (; ..; i = i + 1)` reads better as one line.
-    fn for_init(&mut self, step: StmtId, out: &mut Body) -> StmtId {
+    pub(super) fn for_init(&mut self, step: StmtId, out: &mut Body) -> StmtId {
         let Some(last) = out.last() else { return StmtId::NONE };
         let Stmt::Assign { var, value } = self.ast.stmt(last) else { return StmtId::NONE };
         if !matches!(self.ast.expr(value), Expr::Const(_) | Expr::Var(_)) {
@@ -1367,11 +1445,26 @@ impl Lower<'_, '_> {
         // (`hoisted_test`); `continue` must then not skip them. Otherwise the loop is the endless
         // form, as `gen_loop` prints it.
         let stay_copies = self.has_copies(stay);
+        // A tail of a few assignments (the step of a counted loop) is evaluated inside the test,
+        // `while (i = i + 1, i < n)`, so that `continue` reaches it.
+        let step_in_test = !stay_copies
+            && self.t.continue_count.get(node).is_some_and(|&n| n > 0)
+            && info.continue_target == head
+            && !self.block_is_silent(head)
+            && self.step_block(head);
+        // With copies on the way back, the step and the copies go into the test together when the
+        // test can be hoisted over the copies; that is known once the body is built, so the body
+        // is built with `continue` and, if the step cannot move, its `continue`s become `goto`s.
+        let speculative = stay_copies
+            && info.continue_target == head
+            && info.continue_target != info.header
+            && self.t.continue_count.get(node).is_some_and(|&n| n > 0)
+            && self.step_block(head);
         // C's `continue` goes to the test: right when the tail prints nothing in front of it.
         let continue_ok = if stay_copies {
-            info.continue_target == info.header
+            info.continue_target == info.header || speculative
         } else {
-            info.continue_target == head && self.block_is_silent(head)
+            info.continue_target == head && (step_in_test || self.block_is_silent(head))
         };
         if !continue_ok {
             self.t.extra_label.insert(info.continue_target);
@@ -1384,15 +1477,34 @@ impl Lower<'_, '_> {
             }
             self.gen_node(member, inner, &mut list);
         }
-        self.label(head, last, &mut list);
-        self.block_stmts(head, &mut list);
-        let mut test = self.cond_expr(cond, head);
+        let mut head_list = Body::new();
+        let mut test = if step_in_test {
+            self.cond_expr(cond, Block::NONE)
+        } else {
+            self.block_stmts(head, &mut head_list);
+            self.cond_expr(cond, head)
+        };
         let mut after = Body::new();
         if stay_copies {
             let (mut back, mut leave) = (Body::new(), Body::new());
             self.copies(stay, va, &mut back);
             self.copies(exit, va, &mut leave);
-            match self.hoisted_test(test, &back, &leave, self.func.edge_target(exit)) {
+            let hoisted = self.hoisted_test(test, &back, &leave, self.func.edge_target(exit));
+            let in_test = hoisted.filter(|_| speculative).and_then(|hoisted| self.seq_test(&head_list, &back, hoisted));
+            if speculative && in_test.is_none() {
+                // The step stays a statement: the `continue`s go to it.
+                self.continues_to_goto(list.first, head, va);
+                self.t.extra_label.insert(head);
+            }
+            if let Some(seq) = in_test {
+                test = seq;
+                after = leave;
+            } else {
+                self.label(head, last, &mut list);
+                self.append(&mut list, head_list);
+            }
+            match hoisted {
+                Some(_) if in_test.is_some() => {}
                 Some(hoisted) => {
                     test = hoisted;
                     self.append(&mut list, back);
@@ -1414,6 +1526,9 @@ impl Lower<'_, '_> {
                     return true;
                 }
             }
+        } else {
+            self.label(head, last, &mut list);
+            self.append(&mut list, head_list);
         }
         if exit_is_then {
             test = self.negate(test);
