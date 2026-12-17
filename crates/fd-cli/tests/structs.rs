@@ -22,6 +22,10 @@ fn ok_in(dir: &Path, args: &[&str]) -> String {
 }
 
 fn fixture(name: &str) -> Option<(PathBuf, String)> {
+    fixture_of(name, include_str!("structs_fixture.c"))
+}
+
+fn fixture_of(name: &str, source: &str) -> Option<(PathBuf, String)> {
     if !fd_testkit::cc::cc_available() {
         eprintln!("skipped: no host cc");
         return None;
@@ -30,7 +34,7 @@ fn fixture(name: &str) -> Option<(PathBuf, String)> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let built =
-        fd_testkit::cc::compile_c(include_str!("structs_fixture.c"), &["-O2"]).expect("compile the fixture");
+        fd_testkit::cc::compile_c(source, &["-O2"]).expect("compile the fixture");
     std::fs::copy(&built, dir.join("prog")).expect("copy the fixture");
     Some((dir, "prog".to_string()))
 }
@@ -115,4 +119,31 @@ fn an_anchor_on_one_function_names_the_group() {
     let text = function_text(&dir, "out", "in_bump");
     assert!(text.contains("in_bump(struct In *"), "{text}");
     assert!(text.contains("->b"), "{text}");
+}
+
+/// A project structure reaches a view another function's anchor gives it only when the view lies
+/// within the structure: `pair_free` passes its second string at +16 to `str_free`, whose
+/// parameter the project types `struct Str *` (16 bytes); the pair is no string.
+#[test]
+fn an_anchor_does_not_name_an_object_that_extends_past_it() {
+    let Some((dir, binary)) = fixture_of("extent", include_str!("extent_fixture.c")) else { return };
+    ok_in(&dir, &["project", "init", &binary]);
+    ok_in(
+        &dir,
+        &["annotate", &binary, "types", "--decl", "struct Str @size(0x10) { uint64_t p; int64_t n @ 0x8; };"],
+    );
+    ok_in(&dir, &["export", &binary, "--out", "plain", "--no-project"]);
+    let index = std::fs::read_to_string(dir.join("plain/index.tsv")).expect("index.tsv");
+    let address = index
+        .lines()
+        .find(|l| l.split('\t').nth(2) == Some("str_free"))
+        .and_then(|l| l.split('\t').next())
+        .expect("str_free in the index")
+        .to_string();
+    ok_in(&dir, &["annotate", &binary, "func", &address, "--sig", "void str_free(struct Str *s)"]);
+    ok_in(&dir, &["export", &binary, "--out", "out"]);
+    let text = function_text(&dir, "out", "str_free");
+    assert!(text.contains("str_free(struct Str *"), "{text}");
+    let pair = function_text(&dir, "out", "pair_free");
+    assert!(!pair.contains("pair_free(struct Str *"), "{pair}");
 }

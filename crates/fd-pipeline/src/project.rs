@@ -748,6 +748,11 @@ pub(crate) struct AnchorRecord {
     /// `load(p + offset)[i]` (`p` of the view) whose value points to the element view.
     pub elems: Box<[(u32, u32, u32)]>,
     pub merges: Box<[(fd_analysis::types::Tag, fd_analysis::types::Tag)]>,
+    /// Objects at a non-zero offset of a view passed as a callee's first argument (`Types::passes`,
+    /// `ObjectKey::Member`): (the view's tag, offset, callee), sorted. They extend the view.
+    pub members: Box<[(fd_analysis::types::Tag, u32, fd_core::Va)]>,
+    /// The function's entry: the owner of the tags of its own parameters and result.
+    pub entry: fd_core::Va,
 }
 
 /// No view (`AnchorRecord`).
@@ -838,6 +843,20 @@ impl AnchorRecord {
             loads,
             elems: elems.into_boxed_slice(),
             merges: types.merges.clone().into_boxed_slice(),
+            entry: func.va,
+            members: {
+                let mut m: Vec<_> = types
+                    .passes
+                    .iter()
+                    .filter_map(|p| match p.key {
+                        fd_analysis::types::ObjectKey::Member { tag, offset } => Some((tag, offset, p.callee)),
+                        _ => None,
+                    })
+                    .collect();
+                m.sort_unstable();
+                m.dedup();
+                m.into_boxed_slice()
+            },
         }
     }
 
@@ -855,6 +874,7 @@ impl AnchorRecord {
             + self.loads.len() * 16
             + self.elems.len() * 12
             + self.merges.len() * 16
+            + self.members.len() * 24
     }
 }
 
@@ -945,8 +965,37 @@ pub(crate) fn anchor_views(
             |list: &[(Tag, RecordId)]| list.binary_search_by_key(&tag, |e| e.0).ok().map(|i| list[i].1);
         find(input.extra).or_else(|| find(input.callees)).or_else(|| find(&bound.sig_tags))
     };
+    // The objects the function passes at an offset of view `v` that a callee's anchored first
+    // parameter makes a project structure lie within `r` (a `TStringPair` passes its second
+    // `TString` at +16: it is no `TString` itself).
+    let members_within = |r: RecordId, v: usize| -> bool {
+        let Some(size) = store.record(r).declared_size else { return true };
+        if fd_project::ctype::layout::flexible_tail(store, r).is_some() {
+            return true;
+        }
+        let tag = record.views[v].0;
+        let from = record.members.partition_point(|m| m.0 < tag);
+        record.members[from..].iter().take_while(|m| m.0 == tag).all(|&(_, offset, callee)| {
+            let Some(inner) = Tag::new(callee, 0).and_then(tag_anchor) else { return true };
+            let s = store.record(inner).declared_size.unwrap_or(1);
+            u64::from(offset) + s <= size
+        })
+    };
     for (v, view) in record.views.iter().enumerate() {
         if let Some(r) = tag_anchor(view.0) {
+            // A tag that another function's anchor makes `R` (the whole-program merge's `extra`, a
+            // callee's published anchor or a callee's `sig` this view adopted), not the function's
+            // own `sig` or a class, is `R` here
+            // only when the view lies within it: its own fields, and the objects it passes on at
+            // an offset. A merge or an adopted tag also joins an object with the one at its offset
+            // 0 (a `TStringPair` passed on as its first `TString`, its second at +16). How each
+            // access prints is the leaves' business, not this.
+            let own_sig = view.0.owner() == record.entry
+                && bound.sig_tags.binary_search_by_key(&view.0, |e| e.0).is_ok();
+            let borrowed = !own_sig && view.0.class_id().is_none();
+            if borrowed && !(within(store, r, record.view_fields(v)) && members_within(r, v)) {
+                continue;
+            }
             set(out, &mut refused, v as u32, r, conflicts);
         }
     }
@@ -999,7 +1048,7 @@ pub(crate) fn anchor_views(
     for &(own, other) in record.merges.iter() {
         let Some(r) = tag_anchor(other) else { continue };
         for (v, view) in record.views.iter().enumerate() {
-            if view.0 == own && out[v].is_none() && fits(store, r, record.view_fields(v)) {
+            if view.0 == own && out[v].is_none() && fits(store, r, record.view_fields(v)) && members_within(r, v) {
                 set(out, &mut refused, v as u32, r, conflicts);
             }
         }
@@ -1079,6 +1128,16 @@ pub(crate) fn anchor_views(
 
 /// Whether accesses `fields` fit structure `r`: each one a member (a leaf of its offset and
 /// width), inside an integer member, or in a gap; none beyond `@size`.
+/// Whether every field lies within `r`'s declared size (always, for a record of no declared size or
+/// one ending with a flexible array).
+fn within(store: &TypeStore, r: RecordId, fields: &[(u32, u16, u32)]) -> bool {
+    let Some(size) = store.record(r).declared_size else { return true };
+    if fd_project::ctype::layout::flexible_tail(store, r).is_some() {
+        return true;
+    }
+    fields.iter().all(|&(offset, bits, _)| u64::from(offset) + u64::from(bits / 8).max(1) <= size)
+}
+
 fn fits(store: &TypeStore, r: RecordId, fields: &[(u32, u16, u32)]) -> bool {
     use fd_project::ctype::layout::{LeafKind, leaves};
     let all = leaves(store, r);

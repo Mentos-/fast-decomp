@@ -184,6 +184,18 @@ section 3) *is* then `struct Player`, in every function that shares it.
 4. a leaf of an anchored structure that is an `R *` holds it (the view's pointer field), to a
    fixpoint.
 
+A view whose tag another function anchors (a callee's published anchor or `sig` it adopted, or the
+whole-program merge, below) and not its own `sig` or a class is `R` only when it lies **within** `R`:
+none of its fields, and no object it passes at an offset to a callee whose first parameter is anchored
+(`ObjectKey::Member`: at `k`, of the callee's structure's `@size` `s`, so `k + s`), ends past `R`'s
+`@size`. A merge or an adopted tag also joins an object with the one at its offset 0: a pair of
+strings passes its first string as itself and its second at +16 to the string's destructor, and was
+printed as the string (and a hash-map entry as its key). How an access inside `R` prints stays rule
+3's and the leaves' business: a vector store across two float members does not refuse `R`.
+Measured on a game export: 263 texts changed by this rule alone, every one a view that read past
+its anchor (`LuaState` 68, `SmallPool` 22, `TString` 14), and two anchors that leaked before
+(a string destructor, `Body_GetShapes`) are clean with it.
+
 Two anchors that disagree on one view anchor neither: the header says so (` * project: two
 anchors put struct Select and struct ExprList on one structure: neither is printed there`) — a
 block parameter that holds two kinds of objects (SQLite's `yy_destructor`) is the usual reason. The
